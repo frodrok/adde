@@ -1,3 +1,4 @@
+<<<<<<< HEAD
 # Adde
 
 A configurable, schema-flexible audit logging service written in Go.
@@ -57,3 +58,6 @@ curl -X POST http://localhost:8080/api/events/audit_log \
 ## Configuration
 
 See `config.yaml`. All values can be overridden via environment variables prefixed `ADDE_`, e.g. `ADDE_AUTH_ADMIN_KEY`.
+=======
+# adde
+>>>>>>> d1ea7e60cea675bb3644cca73a72be2df47b2099

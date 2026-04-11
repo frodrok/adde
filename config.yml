@@ -1,0 +1,36 @@
+ingest:
+  kafka:
+    enabled: true
+    brokers:
+      - "localhost:9092"
+    topic: "adde-events"
+    group_id: "adde"
+    tls:
+      enabled: false
+      ca_cert: ""
+      client_cert: ""
+      client_key: ""
+  rest:
+    enabled: true
+    port: 8080
+
+storage:
+  backend: postgres   # or "falkordb"
+  postgres:
+    dsn: "postgres://adde:adde@localhost:5432/adde"
+  falkordb:
+    host: "localhost"
+    port: 6379
+
+dead_letter:
+  backend: none       # or "kafka"
+  topic: "adde-events.dlq"
+
+retention:
+  enabled: true
+  default_ttl_days: 365
+  per_table: {}
+  purge_schedule: "0 2 * * *"
+
+auth:
+  admin_key: ""       # override via ADDE_AUTH_ADMIN_KEY env var

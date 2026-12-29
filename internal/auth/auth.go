@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/hex"
 	"fmt"
 	"net/http"
@@ -20,7 +21,7 @@ type Key struct {
 }
 
 // Store is the interface for persisting API keys.
-// Implementations live in storage/postgres or storage/falkordb.
+// Implementations live in storage/postgres.
 type Store interface {
 	SaveKey(ctx context.Context, k Key) error
 	GetKeyByHash(ctx context.Context, hash string) (*Key, error)
@@ -73,7 +74,7 @@ func (s *Service) Validate(ctx context.Context, plaintext string) (*Key, error) 
 }
 
 func (s *Service) IsAdminKey(plaintext string) bool {
-	return plaintext == s.adminKey
+	return subtle.ConstantTimeCompare([]byte(plaintext), []byte(s.adminKey)) == 1
 }
 
 func (s *Service) List(ctx context.Context) ([]Key, error) {

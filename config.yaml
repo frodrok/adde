@@ -1,0 +1,27 @@
+# Every value can be set with an environment variable, for example
+# ADDE_STORAGE_POSTGRES_DSN for storage.postgres.dsn.
+ingest:
+  rest:
+    enabled: true
+    port: 8080
+  kafka:
+    enabled: true
+    brokers: ["localhost:9092"]
+    topic: "adde-events"
+    dead_letter_topic: "adde-events.dlq"   # events that can never be stored
+    group_id: "adde"
+    tls:
+      enabled: false
+      ca_cert: ""
+      client_cert: ""
+      client_key: ""
+
+storage:
+  postgres:
+    dsn: "postgres://adde:adde@localhost:54329/adde"
+
+auth:
+  admin_key: ""   # required: ADDE_AUTH_ADMIN_KEY
+
+chain:
+  key: ""         # required, at least 32 characters: ADDE_CHAIN_KEY

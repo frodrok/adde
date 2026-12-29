@@ -3,29 +3,41 @@ package postgres
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"strings"
-	"time"
 
 	"github.com/frodrok/adde/internal/auth"
+	"github.com/frodrok/adde/internal/chain"
+	"github.com/frodrok/adde/internal/ingest"
 	"github.com/frodrok/adde/internal/model"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 type Store struct {
 	pool *pgxpool.Pool
+	key  chain.Key
 }
 
-func New(ctx context.Context, dsn string) (*Store, error) {
-	pool, err := pgxpool.New(ctx, dsn)
+func New(ctx context.Context, dsn string, key chain.Key) (*Store, error) {
+	cfg, err := pgxpool.ParseConfig(dsn)
+	if err != nil {
+		return nil, fmt.Errorf("parsing postgres dsn: %w", err)
+	}
+	// Timestamps without an offset must mean the same thing when an event is
+	// stored and when it is verified.
+	cfg.ConnConfig.RuntimeParams["timezone"] = "UTC"
+	pool, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {
 		return nil, fmt.Errorf("connecting to postgres: %w", err)
 	}
 	if err := pool.Ping(ctx); err != nil {
 		return nil, fmt.Errorf("pinging postgres: %w", err)
 	}
-	return &Store{pool: pool}, nil
+	return &Store{pool: pool, key: key}, nil
 }
+
+func (s *Store) Close() { s.pool.Close() }
 
 func (s *Store) Migrate(ctx context.Context) error {
 	_, err := s.pool.Exec(ctx, `
@@ -44,6 +56,32 @@ func (s *Store) Migrate(ctx context.Context) error {
 			hash        TEXT NOT NULL UNIQUE,
 			created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
 		);
+
+		-- Every event, exactly as it was received. The tables users define are
+		-- copies for querying, built from this one.
+		CREATE TABLE IF NOT EXISTS _ledger (
+			seq            BIGINT PRIMARY KEY,
+			table_name     TEXT NOT NULL,
+			schema_version INT  NOT NULL,
+			source         TEXT NOT NULL,
+			source_system  TEXT NOT NULL,
+			origin         TEXT UNIQUE,
+			ingested_at    TIMESTAMPTZ NOT NULL,
+			data           TEXT NOT NULL,
+			prev_hash      BYTEA NOT NULL,
+			hash           BYTEA NOT NULL
+		);
+		CREATE INDEX IF NOT EXISTS _ledger_table ON _ledger (table_name, seq);
+
+		CREATE TABLE IF NOT EXISTS _chain_head (
+			only_row BOOLEAN PRIMARY KEY DEFAULT true CHECK (only_row),
+			seq      BIGINT NOT NULL,
+			hash     BYTEA NOT NULL
+		);
+		INSERT INTO _chain_head (seq, hash)
+		SELECT 0, decode(repeat('00', 32), 'hex')
+		WHERE NOT EXISTS (SELECT 1 FROM _ledger)
+		ON CONFLICT DO NOTHING;
 	`)
 	return err
 }
@@ -51,17 +89,25 @@ func (s *Store) Migrate(ctx context.Context) error {
 // --- Schema ---
 
 func (s *Store) GetCurrentSchema(ctx context.Context, tableName string) (*model.SchemaVersion, error) {
-	row := s.pool.QueryRow(ctx, `
+	return currentSchema(ctx, s.pool, tableName)
+}
+
+// currentSchema returns ingest.ErrUnknownTable when the table has no schema.
+func currentSchema(ctx context.Context, q interface {
+	QueryRow(context.Context, string, ...any) pgx.Row
+}, tableName string) (*model.SchemaVersion, error) {
+	var sv model.SchemaVersion
+	var colJSON []byte
+	err := q.QueryRow(ctx, `
 		SELECT table_name, version, columns, changed_at, changed_by
 		FROM _schema_definitions
 		WHERE table_name = $1
 		ORDER BY version DESC
 		LIMIT 1
-	`, tableName)
-
-	var sv model.SchemaVersion
-	var colJSON []byte
-	err := row.Scan(&sv.TableName, &sv.Version, &colJSON, &sv.ChangedAt, &sv.ChangedBy)
+	`, tableName).Scan(&sv.TableName, &sv.Version, &colJSON, &sv.ChangedAt, &sv.ChangedBy)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ingest.ErrUnknownTable
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -94,155 +140,7 @@ func (s *Store) ListSchemas(ctx context.Context) ([]model.SchemaVersion, error) 
 		}
 		schemas = append(schemas, sv)
 	}
-	return schemas, nil
-}
-
-func (s *Store) UpsertSchema(ctx context.Context, tableName string, cols []model.ColumnDef, changedBy string) (*model.SchemaVersion, error) {
-	current, err := s.GetCurrentSchema(ctx, tableName)
-	if err != nil && !isNotFound(err) {
-		return nil, err
-	}
-
-	newVersion := 1
-	if current != nil {
-		newVersion = current.Version + 1
-		if err := s.diffAndAlter(ctx, tableName, current.Columns, cols); err != nil {
-			return nil, fmt.Errorf("altering table: %w", err)
-		}
-	} else {
-		if err := s.createTable(ctx, tableName, cols); err != nil {
-			return nil, fmt.Errorf("creating table: %w", err)
-		}
-	}
-
-	colJSON, _ := json.Marshal(cols)
-	sv := model.SchemaVersion{
-		TableName: tableName,
-		Version:   newVersion,
-		Columns:   cols,
-		ChangedAt: time.Now().UTC(),
-		ChangedBy: changedBy,
-	}
-
-	_, err = s.pool.Exec(ctx, `
-		INSERT INTO _schema_definitions (table_name, version, columns, changed_at, changed_by)
-		VALUES ($1, $2, $3, $4, $5)
-	`, sv.TableName, sv.Version, colJSON, sv.ChangedAt, sv.ChangedBy)
-	if err != nil {
-		return nil, err
-	}
-
-	return &sv, nil
-}
-
-func (s *Store) DeleteSchema(ctx context.Context, tableName string) error {
-	_, err := s.pool.Exec(ctx, fmt.Sprintf(`DROP TABLE IF EXISTS %q`, tableName))
-	if err != nil {
-		return err
-	}
-	_, err = s.pool.Exec(ctx, `DELETE FROM _schema_definitions WHERE table_name = $1`, tableName)
-	return err
-}
-
-func (s *Store) createTable(ctx context.Context, tableName string, cols []model.ColumnDef) error {
-	var sb strings.Builder
-	sb.WriteString(fmt.Sprintf("CREATE TABLE IF NOT EXISTS %q (", tableName))
-	sb.WriteString(`"_ingested_at" TIMESTAMPTZ NOT NULL DEFAULT now(),`)
-	sb.WriteString(`"_source" TEXT NOT NULL,`)
-	sb.WriteString(`"_source_system" TEXT NOT NULL,`)
-	sb.WriteString(`"_schema_version" INT NOT NULL,`)
-
-	for i, col := range cols {
-		nullStr := "NOT NULL"
-		if col.Nullable {
-			nullStr = "NULL"
-		}
-		sb.WriteString(fmt.Sprintf(`%q %s %s`, col.Name, col.Type, nullStr))
-		if i < len(cols)-1 {
-			sb.WriteString(", ")
-		}
-	}
-	sb.WriteString(")")
-	_, err := s.pool.Exec(ctx, sb.String())
-	return err
-}
-
-func (s *Store) diffAndAlter(ctx context.Context, tableName string, old, new []model.ColumnDef) error {
-	oldMap := make(map[string]model.ColumnDef)
-	for _, c := range old {
-		oldMap[c.Name] = c
-	}
-	newMap := make(map[string]model.ColumnDef)
-	for _, c := range new {
-		newMap[c.Name] = c
-	}
-
-	// Add new columns
-	for _, c := range new {
-		if _, exists := oldMap[c.Name]; !exists {
-			null := "NOT NULL"
-			if c.Nullable {
-				null = "NULL"
-			}
-			_, err := s.pool.Exec(ctx, fmt.Sprintf(`ALTER TABLE %q ADD COLUMN %q %s %s`, tableName, c.Name, c.Type, null))
-			if err != nil {
-				return err
-			}
-		}
-	}
-
-	// Drop removed columns
-	for _, c := range old {
-		if _, exists := newMap[c.Name]; !exists {
-			_, err := s.pool.Exec(ctx, fmt.Sprintf(`ALTER TABLE %q DROP COLUMN %q`, tableName, c.Name))
-			if err != nil {
-				return err
-			}
-		}
-	}
-
-	// Type changes
-	for _, c := range new {
-		if o, exists := oldMap[c.Name]; exists && o.Type != c.Type {
-			_, err := s.pool.Exec(ctx, fmt.Sprintf(`ALTER TABLE %q ALTER COLUMN %q TYPE %s USING %q::%s`, tableName, c.Name, c.Type, c.Name, c.Type))
-			if err != nil {
-				return err
-			}
-		}
-	}
-
-	return nil
-}
-
-// --- Events ---
-
-func (s *Store) InsertEvent(ctx context.Context, tableName string, sv *model.SchemaVersion, data map[string]interface{}, source, sourceSystem string) error {
-	cols := []string{"_ingested_at", "_source", "_source_system", "_schema_version"}
-	vals := []interface{}{time.Now().UTC(), source, sourceSystem, sv.Version}
-
-	for _, col := range sv.Columns {
-		cols = append(cols, col.Name)
-		vals = append(vals, data[col.Name])
-	}
-
-	placeholders := make([]string, len(vals))
-	for i := range vals {
-		placeholders[i] = fmt.Sprintf("$%d", i+1)
-	}
-
-	quotedCols := make([]string, len(cols))
-	for i, c := range cols {
-		quotedCols[i] = fmt.Sprintf("%q", c)
-	}
-
-	query := fmt.Sprintf(`INSERT INTO %q (%s) VALUES (%s)`,
-		tableName,
-		strings.Join(quotedCols, ", "),
-		strings.Join(placeholders, ", "),
-	)
-
-	_, err := s.pool.Exec(ctx, query, vals...)
-	return err
+	return schemas, rows.Err()
 }
 
 // --- Auth key store ---
@@ -279,14 +177,10 @@ func (s *Store) ListKeys(ctx context.Context) ([]auth.Key, error) {
 		}
 		keys = append(keys, k)
 	}
-	return keys, nil
+	return keys, rows.Err()
 }
 
 func (s *Store) DeleteKey(ctx context.Context, systemName string) error {
 	_, err := s.pool.Exec(ctx, `DELETE FROM _api_keys WHERE system_name = $1`, systemName)
 	return err
-}
-
-func isNotFound(err error) bool {
-	return err != nil && err.Error() == "no rows in result set"
 }

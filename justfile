@@ -1,58 +1,47 @@
-# Adde — local dev commands
+# Adde: commands for local development
 
-# Start all infrastructure (Postgres, FalkorDB, Kafka)
+export ADDE_AUTH_ADMIN_KEY := env("ADDE_AUTH_ADMIN_KEY", "dev-admin-key")
+export ADDE_CHAIN_KEY := env("ADDE_CHAIN_KEY", "dev-chain-key-only-for-local-use")
+
+topics := "docker compose exec -T kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --create --if-not-exists --topic"
+
+# Start Postgres and Kafka
 up:
-    docker compose up -d
-    @echo "Waiting for services..."
-    @docker compose wait postgres kafka || true
-    @echo "Infrastructure ready."
+    docker compose up -d --wait
+    {{topics}} adde-events
+    {{topics}} adde-events.dlq
 
-# Stop all infrastructure
+# Stop them, keeping the events
 down:
     docker compose down
 
-# Stop and remove volumes (clean slate)
+# Stop them and delete all events
 reset:
     docker compose down -v
 
-# Run the service (requires config.yaml with admin key set)
+# Run Adde
 run:
-    ADDE_AUTH_ADMIN_KEY=dev-admin-key go run ./cmd/adde
+    go run ./cmd/adde
 
-# Run with a custom config
-run-config cfg:
-    ADDE_CONFIG={{cfg}} go run ./cmd/adde
-
-# Build binary
 build:
     go build -o bin/adde ./cmd/adde
 
-# Run tests
+# Run all tests. The ones that need a database use a temporary schema in it.
 test:
-    go test ./...
+    ADDE_TEST_DSN=postgres://adde:adde@localhost:54329/adde go test ./...
 
-# Tidy dependencies
-tidy:
-    go mod tidy
-
-# Lint (requires golangci-lint)
-lint:
-    golangci-lint run ./...
-
-# Mint an API key (requires running service)
-# Usage: just mint my-service
+# Create an API key: just mint my-service
 mint name:
-    curl -s -X PUT http://localhost:8080/api/keys/mint \
-        -H "X-API-Key: dev-admin-key" \
-        -H "Content-Type: application/json" \
-        -d '{"system-name": "{{name}}"}' | jq
+    @curl -s -X PUT localhost:8080/api/keys/mint -H "X-API-Key: $ADDE_AUTH_ADMIN_KEY" -d '{"system-name": "{{name}}"}'
 
-# List API keys
-keys:
-    curl -s http://localhost:8080/api/keys \
-        -H "X-API-Key: dev-admin-key" | jq
+# Send one line of JSON from stdin to Kafka
+send:
+    docker compose exec -T kafka /opt/kafka/bin/kafka-console-producer.sh --bootstrap-server localhost:9092 --topic adde-events
 
-# List schemas
-schemas:
-    curl -s http://localhost:8080/api/data-model \
-        -H "X-API-Key: dev-admin-key" | jq
+# Show the events that were rejected, and why
+rejected:
+    docker compose exec -T kafka /opt/kafka/bin/kafka-console-consumer.sh --bootstrap-server localhost:9092 --topic adde-events.dlq --from-beginning --timeout-ms 5000 --property print.headers=true
+
+# Check the whole log
+verify:
+    @curl -s localhost:8080/api/chain/verify -H "X-API-Key: $ADDE_AUTH_ADMIN_KEY"

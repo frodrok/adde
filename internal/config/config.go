@@ -8,11 +8,14 @@ import (
 )
 
 type Config struct {
-	Ingest    IngestConfig    `mapstructure:"ingest"`
-	Storage   StorageConfig   `mapstructure:"storage"`
-	DeadLetter DeadLetterConfig `mapstructure:"dead_letter"`
-	Retention RetentionConfig  `mapstructure:"retention"`
-	Auth      AuthConfig      `mapstructure:"auth"`
+	Ingest  IngestConfig  `mapstructure:"ingest"`
+	Storage StorageConfig `mapstructure:"storage"`
+	Auth    AuthConfig    `mapstructure:"auth"`
+	Chain   ChainConfig   `mapstructure:"chain"`
+}
+
+type ChainConfig struct {
+	Key string `mapstructure:"key"`
 }
 
 type IngestConfig struct {
@@ -21,11 +24,12 @@ type IngestConfig struct {
 }
 
 type KafkaConfig struct {
-	Enabled  bool      `mapstructure:"enabled"`
-	Brokers  []string  `mapstructure:"brokers"`
-	Topic    string    `mapstructure:"topic"`
-	GroupID  string    `mapstructure:"group_id"`
-	TLS      TLSConfig `mapstructure:"tls"`
+	Enabled         bool      `mapstructure:"enabled"`
+	Brokers         []string  `mapstructure:"brokers"`
+	Topic           string    `mapstructure:"topic"`
+	DeadLetterTopic string    `mapstructure:"dead_letter_topic"`
+	GroupID         string    `mapstructure:"group_id"`
+	TLS             TLSConfig `mapstructure:"tls"`
 }
 
 type TLSConfig struct {
@@ -41,30 +45,11 @@ type RESTConfig struct {
 }
 
 type StorageConfig struct {
-	Backend  string         `mapstructure:"backend"`
 	Postgres PostgresConfig `mapstructure:"postgres"`
-	FalkorDB FalkorDBConfig `mapstructure:"falkordb"`
 }
 
 type PostgresConfig struct {
 	DSN string `mapstructure:"dsn"`
-}
-
-type FalkorDBConfig struct {
-	Host string `mapstructure:"host"`
-	Port int    `mapstructure:"port"`
-}
-
-type DeadLetterConfig struct {
-	Backend string `mapstructure:"backend"`
-	Topic   string `mapstructure:"topic"`
-}
-
-type RetentionConfig struct {
-	Enabled        bool           `mapstructure:"enabled"`
-	DefaultTTLDays int            `mapstructure:"default_ttl_days"`
-	PerTable       map[string]int `mapstructure:"per_table"`
-	PurgeSchedule  string         `mapstructure:"purge_schedule"`
 }
 
 type AuthConfig struct {
@@ -90,6 +75,18 @@ func Load(path string) (*Config, error) {
 
 	if cfg.Auth.AdminKey == "" {
 		return nil, fmt.Errorf("auth.admin_key must be set (or ADDE_AUTH_ADMIN_KEY env var)")
+	}
+
+	if !cfg.Ingest.REST.Enabled && !cfg.Ingest.Kafka.Enabled {
+		return nil, fmt.Errorf("enable at least one of ingest.rest and ingest.kafka")
+	}
+	if k := cfg.Ingest.Kafka; k.Enabled {
+		if len(k.Brokers) == 0 || k.Topic == "" || k.GroupID == "" || k.DeadLetterTopic == "" {
+			return nil, fmt.Errorf("ingest.kafka needs brokers, topic, group_id and dead_letter_topic")
+		}
+		if k.Topic == k.DeadLetterTopic {
+			return nil, fmt.Errorf("ingest.kafka.dead_letter_topic must differ from topic")
+		}
 	}
 
 	return &cfg, nil
